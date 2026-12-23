@@ -1,262 +1,169 @@
 import asyncio
-import logging
 import os
+import random
 from contextlib import asynccontextmanager
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 from typing import Literal, Optional
-from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from supabase import Client, create_client
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-)
+from telegram.ext import Application, CommandHandler, ContextTypes
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("zemen_bet")
+# =========================================================
+# Environment Variables (configured on Render)
+# =========================================================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+WEB_APP_URL = os.getenv("WEB_APP_URL", "https://temesgen72-zemen-game-bot.onrender.com")
+ADMIN_TG_ID = os.getenv("ADMIN_TG_ID", "")
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEB_APP_URL = os.environ.get("WEB_APP_URL", "").strip().rstrip("/")
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()
-
-ADMIN_IDS = {
-    x.strip()
-    for x in os.environ.get("ADMIN_TG_ID", "").split(",")
-    if x.strip()
-}
-
-if not (BOT_TOKEN and SUPABASE_URL and SUPABASE_KEY):
-    raise RuntimeError(
-        "Missing BOT_TOKEN, SUPABASE_URL, or SUPABASE_KEY in environment variables."
-    )
+if not SUPABASE_URL or not SUPABASE_KEY:
+    raise RuntimeError("SUPABASE_URL and SUPABASE_KEY must be set in Render environment variables.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-tg_app: Application = Application.builder().token(BOT_TOKEN).build()
+tg_app: Optional[Application] = None
 
 
-def is_admin(user_id: int | str) -> bool:
-    return str(user_id) in ADMIN_IDS
+def to_money(value) -> Decimal:
+    return Decimal(str(value or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def to_money(val) -> Decimal:
-    try:
-        return Decimal(str(val)).quantize(Decimal("0.01"))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid money value: {val}") from exc
-
-
-async def safe_dm(chat_id: int, text: str, reply_markup=None) -> None:
-    try:
-        await tg_app.bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            reply_markup=reply_markup,
-        )
-    except Exception as exc:
-        logger.warning("DM failed for %s: %s", chat_id, exc)
-
-
-def get_or_create_user(telegram_id: int, username: Optional[str] = None) -> dict:
-    uid = str(telegram_id)
-    res = supabase.table("users").select("*").eq("telegram_id", uid).execute()
+def get_or_create_user(telegram_id: str, name: str = "Zemen Player") -> dict:
+    tg_id = str(telegram_id)
+    res = supabase.table("users").select("*").eq("telegram_id", tg_id).execute()
     if res.data:
-        user = res.data[0]
-        if username and user.get("username") != username:
-            supabase.table("users").update({"username": username}).eq(
-                "telegram_id", uid
-            ).execute()
-            user["username"] = username
-        return user
+        return res.data[0]
 
-    payload = {
-        "telegram_id": uid,
-        "username": username or "",
-        "balance": 0.0,
-        "wager_left": 0.0,
+    new_user = {
+        "telegram_id": tg_id,
+        "name": name or "Zemen Player",
+        "balance": 15.00,
+        "wager_left": 1500.00,
     }
-    created = supabase.table("users").insert(payload).execute()
-    if created.data:
-        return created.data[0]
-    return payload
+    created = supabase.table("users").insert(new_user).execute()
+    return created.data[0] if created.data else new_user
 
 
-async def process_tx_action(tx_id: int, action: Literal["approve", "reject"]) -> str:
-    res = supabase.table("transactions").select("*").eq("id", tx_id).execute()
-    if not res.data:
-        return f"Transaction #{tx_id} not found."
-
-    tx = res.data[0]
-    if tx.get("status") != "Pending":
-        return f"Transaction #{tx_id} is already {tx.get('status')}."
-
-    uid = str(tx["telegram_id"])
-    amount = to_money(tx.get("amount", 0))
-    tx_type = tx.get("tx_type", "Deposit")
-
-    user_res = supabase.table("users").select("*").eq("telegram_id", uid).execute()
-    user = user_res.data[0] if user_res.data else {"balance": 0, "wager_left": 0}
-    bal = to_money(user.get("balance", 0))
-    wager = to_money(user.get("wager_left", 0))
-
-    if action == "approve":
-        if tx_type == "Deposit":
-            bonus = to_money(amount * Decimal("0.10"))
-            new_bal = to_money(bal + amount + bonus)
-            new_wager = to_money(wager + bonus * Decimal("3"))
-            supabase.table("users").update(
-                {
-                    "balance": float(new_bal),
-                    "wager_left": float(new_wager),
-                }
-            ).eq("telegram_id", uid).execute()
-            supabase.table("transactions").update({"status": "Approved"}).eq(
-                "id", tx_id
-            ).execute()
-            await safe_dm(
-                int(uid),
-                f"Deposit Approved! +{amount} ETB (Bonus: +{bonus} ETB). New balance: {new_bal} ETB.",
-            )
-        else:
-            supabase.table("transactions").update({"status": "Approved"}).eq(
-                "id", tx_id
-            ).execute()
-            await safe_dm(int(uid), f"Withdrawal Paid! {amount} ETB.")
-        return f"APPROVED {tx_type} #{tx_id} for {uid}"
-
-    # action == "reject"
-    if tx_type == "Withdraw":
-        new_bal = to_money(bal + amount)
-        supabase.table("users").update({"balance": float(new_bal)}).eq(
-            "telegram_id", uid
-        ).execute()
-        supabase.table("transactions").update({"status": "Rejected"}).eq(
-            "id", tx_id
-        ).execute()
-        await safe_dm(
-            int(uid),
-            f"Withdrawal Rejected. {amount} ETB refunded. Balance: {new_bal} ETB.",
-        )
+# =========================================================
+# Telegram Bot Handlers
+# =========================================================
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if user:
+        get_or_create_user(str(user.id), user.first_name or "Zemen Player")
+        url = f"{WEB_APP_URL}?uid={user.id}&name={user.first_name or 'Player'}"
     else:
-        supabase.table("transactions").update({"status": "Rejected"}).eq(
-            "id", tx_id
-        ).execute()
-        await safe_dm(int(uid), f"Deposit Rejected for #{tx_id}.")
-    return f"REJECTED {tx_type} #{tx_id} for {uid}"
+        url = WEB_APP_URL
 
-
-# --- Telegram Bot Handlers ---
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not update.message:
-        return
-    user = update.effective_user
-    db_user = get_or_create_user(user.id, user.username)
-    bal = to_money(db_user.get("balance", 0))
-
-    buttons = []
-    if WEB_APP_URL.startswith("https://"):
-        safe_url = f"{WEB_APP_URL}?tg_id={quote(str(user.id))}"
-        buttons.append(
-            [InlineKeyboardButton("Open Zemen Bet", web_app=WebAppInfo(url=safe_url))]
-        )
-
-    reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🎮 Open Zemen Bet", web_app=WebAppInfo(url=url))]]
+    )
     await update.message.reply_text(
-        f"Welcome to Zemen Bet!\nID: {user.id}\nBalance: {bal} ETB",
-        reply_markup=reply_markup,
+        "🎉 እንኳን ወደ ዘመን ጌም ቤት (Zemen Game Bet) በደህና መጡ!\n\n"
+        "ለመጫወት ከታች ያለውን Open Zemen Bet ይጫኑ።",
+        reply_markup=keyboard,
     )
 
 
-async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or not update.message:
-        return
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    db_user = get_or_create_user(user.id, user.username)
+    if not user:
+        return
+    u = get_or_create_user(str(user.id), user.first_name or "Zemen Player")
+    bal = float(to_money(u.get("balance", 0)))
+    wager = float(to_money(u.get("wager_left", 0)))
     await update.message.reply_text(
-        f"Balance: {to_money(db_user.get('balance', 0))} ETB\n"
-        f"Wager left: {to_money(db_user.get('wager_left', 0))} ETB"
+        f"💰 Balance: {bal:.2f} ETB\n🎯 Wager Left: {wager:.2f} ETB"
     )
 
 
-async def on_admin_callback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    query = update.callback_query
-    if not query or not query.from_user:
+async def run_bot_polling():
+    global tg_app
+    if not BOT_TOKEN:
         return
-    if not is_admin(query.from_user.id):
-        await query.answer("Admin only.", show_alert=True)
-        return
-
-    data = query.data or ""
-    parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "tx":
-        await query.answer("Invalid action.", show_alert=True)
-        return
-
-    action = parts[1]
-    if action not in ("approve", "reject"):
-        await query.answer("Unknown action.", show_alert=True)
-        return
-
-    tx_id = int(parts[2])
-    result = await process_tx_action(tx_id, action)  # type: ignore[arg-type]
-    await query.answer("Done")
-    if query.message:
-        await query.message.reply_text(result)
-
-
-tg_app.add_handler(CommandHandler("start", cmd_start))
-tg_app.add_handler(CommandHandler("balance", cmd_balance))
-tg_app.add_handler(CallbackQueryHandler(on_admin_callback, pattern=r"^tx:"))
-
-
-# --- FastAPI Lifespan (Polling Bot + Web API) ---
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    polling_task = None
+    tg_app = Application.builder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", start_cmd))
+    tg_app.add_handler(CommandHandler("balance", balance_cmd))
     await tg_app.initialize()
     await tg_app.start()
-    try:
-        await tg_app.bot.delete_webhook(drop_pending_updates=False)
-        polling_task = asyncio.create_task(
-            tg_app.updater.start_polling(drop_pending_updates=False)
-        )
-        logger.info("Telegram bot polling started.")
-        yield
-    finally:
-        if tg_app.updater and tg_app.updater.running:
-            await tg_app.updater.stop()
-        if polling_task and not polling_task.done():
-            polling_task.cancel()
+    await tg_app.updater.start_polling(drop_pending_updates=True)
+
+
+async def stop_bot_polling():
+    global tg_app
+    if tg_app:
+        await tg_app.updater.stop()
         await tg_app.stop()
         await tg_app.shutdown()
-        logger.info("Telegram bot stopped.")
+        tg_app = None
 
 
-app = FastAPI(title="Zemen Bet", lifespan=lifespan)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bot_task = None
+    if BOT_TOKEN:
+        bot_task = asyncio.create_task(run_bot_polling())
+    try:
+        yield
+    finally:
+        if bot_task:
+            await stop_bot_polling()
+            bot_task.cancel()
 
 
-class TxRequest(BaseModel):
-    telegram_id: int
-    username: Optional[str] = None
-    tx_type: Literal["Deposit", "Withdraw"]
+# =========================================================
+# FastAPI App
+# =========================================================
+app = FastAPI(title="Zemen Game Bet", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# =========================================================
+# Pydantic Models
+# =========================================================
+class BetRequest(BaseModel):
+    telegram_id: str | int
+    delta: float
+    wager_used: float = Field(default=0, ge=0)
+
+
+class GamePlayRequest(BaseModel):
+    telegram_id: str | int
+    game: Literal["aviator", "chicken_road", "keno", "plinko"]
+    bet: float = Field(..., gt=0)
+    picks: Optional[list[int]] = None
+    target_multiplier: Optional[float] = Field(default=1.5, gt=1.0)
+
+
+class TransactionRequest(BaseModel):
+    telegram_id: str | int
+    type: Literal["deposit", "withdraw"]
+    method: str
     amount: float = Field(..., gt=0)
-    reference: Optional[str] = None
+    reference: str
 
 
 class AdminTxAction(BaseModel):
-    admin_tg_id: int
-    tx_id: int
+    tx_id: str | int
     action: Literal["approve", "reject"]
 
 
+# =========================================================
+# Core Routes
+# =========================================================
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -264,78 +171,180 @@ def health():
 
 @app.get("/")
 def serve_index():
-    index_path = os.path.join(os.path.dirname(__file__), "index.html")
-    if os.path.exists(index_path):
-        return FileResponse(index_path)
-    return {"status": "ok", "message": "Zemen Bet backend running"}
+    index_path = Path(__file__).parent / "index.html"
+    if not index_path.exists():
+        return JSONResponse({"error": "index.html not found"}, status_code=404)
+    return FileResponse(index_path)
 
 
 @app.get("/api/user/{telegram_id}")
-def get_user(telegram_id: int, username: Optional[str] = None):
-    user = get_or_create_user(telegram_id, username)
+def api_get_user(telegram_id: str, name: str = Query(default="Zemen Player")):
+    user = get_or_create_user(telegram_id, name)
+    tx_res = (
+        supabase.table("transactions")
+        .select("*")
+        .eq("telegram_id", str(telegram_id))
+        .order("id", desc=True)
+        .limit(10)
+        .execute()
+    )
     return {
-        "telegram_id": str(telegram_id),
-        "balance": float(to_money(user.get("balance", 0))),
-        "wager_left": float(to_money(user.get("wager_left", 0))),
+        "user": user,
+        "transactions": tx_res.data or [],
+    }
+
+
+@app.post("/api/bet")
+def api_bet(req: BetRequest):
+    tg_id = str(req.telegram_id)
+    user = get_or_create_user(tg_id)
+
+    cur_bal = to_money(user.get("balance", 0))
+    cur_wager = to_money(user.get("wager_left", 0))
+    delta = to_money(req.delta)
+    wager_used = to_money(req.wager_used)
+
+    new_bal = to_money(cur_bal + delta)
+    if new_bal < Decimal("0.00"):
+        raise HTTPException(status_code=400, detail="Insufficient balance")
+
+    new_wager = max(Decimal("0.00"), to_money(cur_wager - wager_used))
+
+    supabase.table("users").update(
+        {
+            "balance": float(new_bal),
+            "wager_left": float(new_wager),
+        }
+    ).eq("telegram_id", tg_id).execute()
+
+    return {
+        "ok": True,
+        "balance": float(new_bal),
+        "wager_left": float(new_wager),
+    }
+
+
+@app.post("/api/game/play")
+def api_play_game(req: GamePlayRequest):
+    tg_id = str(req.telegram_id)
+    bet = to_money(req.bet)
+    user = get_or_create_user(tg_id)
+    bal = to_money(user.get("balance", 0))
+    wager_left = to_money(user.get("wager_left", 0))
+
+    if bal < bet:
+        raise HTTPException(status_code=400, detail="Insufficient balance")
+
+    bal_after_bet = to_money(bal - bet)
+    drawn: list[int] | list[float] = []
+    hits = 0
+    multiplier = Decimal("0.00")
+
+    if req.game == "keno":
+        picks = req.picks or []
+        if not (1 <= len(picks) <= 5):
+            raise HTTPException(status_code=400, detail="Pick 1 to 5 numbers")
+        drawn = sorted(random.sample(range(1, 25), 5))
+        hits = len(set(picks) & set(drawn))
+        payout_table = {0: "0.00", 1: "0.50", 2: "1.50", 3: "3.00", 4: "6.00", 5: "15.00"}
+        multiplier = Decimal(payout_table[hits])
+    elif req.game == "plinko":
+        multiplier = random.choice(
+            [Decimal("0.50"), Decimal("1.20"), Decimal("3.00"), Decimal("1.20"), Decimal("0.50")]
+        )
+    else:
+        crash_point = Decimal(str(round(random.uniform(1.05, 4.50), 2)))
+        target = Decimal(str(req.target_multiplier or 1.5))
+        if crash_point >= target:
+            multiplier = target
+        drawn = [float(crash_point)]
+
+    payout = to_money(bet * multiplier)
+    new_bal = to_money(bal_after_bet + payout)
+    new_wager = max(Decimal("0.00"), to_money(wager_left - bet))
+
+    supabase.table("users").update(
+        {
+            "balance": float(new_bal),
+            "wager_left": float(new_wager),
+        }
+    ).eq("telegram_id", tg_id).execute()
+
+    return {
+        "ok": True,
+        "game": req.game,
+        "bet": float(bet),
+        "multiplier": float(multiplier),
+        "payout": float(payout),
+        "balance": float(new_bal),
+        "wager_left": float(new_wager),
+        "drawn": drawn,
+        "hits": hits,
     }
 
 
 @app.post("/api/transaction")
-async def create_transaction(req: TxRequest):
-    amount = to_money(req.amount)
-    user = get_or_create_user(req.telegram_id, req.username)
-    bal = to_money(user.get("balance", 0))
+async def api_create_transaction(req: TransactionRequest):
+    tg_id = str(req.telegram_id)
+    user = get_or_create_user(tg_id)
+    amt = to_money(req.amount)
 
-    if req.tx_type == "Withdraw":
-        if bal < amount:
-            raise HTTPException(status_code=400, detail="Insufficient balance")
-        new_bal = to_money(bal - amount)
-        supabase.table("users").update({"balance": float(new_bal)}).eq(
-            "telegram_id", str(req.telegram_id)
-        ).execute()
+    if req.type == "withdraw" and to_money(user.get("balance", 0)) < amt:
+        raise HTTPException(status_code=400, detail="Insufficient balance")
 
-    insert_res = (
-        supabase.table("transactions")
-        .insert(
-            {
-                "telegram_id": str(req.telegram_id),
-                "tx_type": req.tx_type,
-                "amount": float(amount),
-                "reference": req.reference or "",
-                "status": "Pending",
-            }
-        )
-        .execute()
-    )
-    tx_row = insert_res.data[0] if insert_res.data else {}
-    tx_id = tx_row.get("id")
+    tx_data = {
+        "telegram_id": tg_id,
+        "type": req.type,
+        "method": req.method,
+        "amount": float(amt),
+        "reference": req.reference,
+        "status": "pending",
+    }
+    res = supabase.table("transactions").insert(tx_data).execute()
+    tx = res.data[0] if res.data else tx_data
 
-    if tx_id is not None:
-        kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "Approve", callback_data=f"tx:approve:{tx_id}"
-                    ),
-                    InlineKeyboardButton(
-                        "Reject", callback_data=f"tx:reject:{tx_id}"
-                    ),
-                ]
-            ]
-        )
-        for admin_id in ADMIN_IDS:
-            await safe_dm(
-                int(admin_id),
-                f"New {req.tx_type} #{tx_id}\nUser: {req.telegram_id}\nAmount: {amount} ETB\nRef: {req.reference or '-'}",
-                reply_markup=kb,
+    # Notify admin on Telegram if configured
+    if tg_app and ADMIN_TG_ID:
+        try:
+            await tg_app.bot.send_message(
+                chat_id=int(ADMIN_TG_ID),
+                text=(
+                    f"🔔 New {req.type.upper()} Request\n"
+                    f"User ID: {tg_id}\n"
+                    f"Method: {req.method}\n"
+                    f"Amount: {float(amt):.2f} ETB\n"
+                    f"Ref: {req.reference}\n"
+                    f"Status: pending"
+                ),
             )
+        except Exception:
+            pass
 
-    return {"status": "Pending", "transaction": tx_row}
+    return {"ok": True, "transaction": tx}
 
 
 @app.post("/api/admin/transaction")
-async def admin_transaction(req: AdminTxAction):
-    if not is_admin(req.admin_tg_id):
-        raise HTTPException(status_code=403, detail="Forbidden")
-    result = await process_tx_action(req.tx_id, req.action)
-    return {"result": result}
+def api_admin_transaction(req: AdminTxAction):
+    tx_res = supabase.table("transactions").select("*").eq("id", req.tx_id).execute()
+    if not tx_res.data:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    tx = tx_res.data[0]
+    if tx.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="Transaction already processed")
+
+    new_status = "approved" if req.action == "approve" else "rejected"
+    supabase.table("transactions").update({"status": new_status}).eq("id", req.tx_id).execute()
+
+    if req.action == "approve":
+        tg_id = str(tx["telegram_id"])
+        user = get_or_create_user(tg_id)
+        bal = to_money(user.get("balance", 0))
+        amt = to_money(tx["amount"])
+        if tx["type"] == "deposit":
+            new_bal = to_money(bal + amt)
+        else:
+            new_bal = max(Decimal("0.00"), to_money(bal - amt))
+        supabase.table("users").update({"balance": float(new_bal)}).eq("telegram_id", tg_id).execute()
+
+    return {"ok": True, "status": new_status}
